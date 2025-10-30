@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Web Sequencer ↔ Ableton</title>
+  <style>
+    body{font-family:system-ui,sans-serif;margin:0;padding:2rem;display:flex;flex-direction:column;gap:1.5rem;align-items:center;background:#111;color:#eee}
+    h1{margin:0;font-size:1.8rem}
+    section.controls,label{display:flex;gap:.8rem;align-items:center}
+    label>input,label>select{padding:.3rem .5rem;font-size:1rem;border-radius:.4rem;border:1px solid #555;background:#222;color:#eee}
+    button{padding:.4rem 1rem;font-size:1rem;border:1px solid #555;border-radius:.4rem;background:#444;color:#eee;cursor:pointer}
+    button:disabled{opacity:.4;cursor:not-allowed}
+    table{border-collapse:collapse}
+    td,th{border:1px solid #333;width:32px;height:32px;text-align:center}
+    td input{width:100%;height:100%;cursor:pointer}
+    tr.pad-label td{background:#222;font-weight:600}
+    td.step-current{outline:2px solid #0af}
+    /* Knobs */
+    .knobs{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1rem;width:100%}
+    .knob-box{background:#222;border:1px solid #333;border-radius:.6rem;padding:.8rem;display:flex;flex-direction:column;gap:.4rem;align-items:center}
+    .knob-box label{font-size:.88rem}
+    .knob-box input[type=range]{width:100%}
+  </style>
+</head>
+<body>
+
+<h1>Sequenciador 16 passos + 10 Knobs MIDI</h1>
+
+<!-- CONTROLES GERAIS -->
+<section class="controls">
+  <label>MIDI Out:
+    <select id="midi-outs"></select>
+  </label>
+  <label>BPM:
+    <input type="number" id="bpm" value="120" min="20" max="300">
+  </label>
+  <button id="play">Play</button>
+  <button id="stop" disabled>Stop</button>
+</section>
+
+<!-- SEQUENCIADOR -->
+<table id="seq"></table>
+
+<!-- KNOBS -->
+<section class="knobs" id="knob-area"></section>
+
+<script>
+(async () => {
+  /* ---------- SETUP MIDI ---------- */
+  const midi = await navigator.requestMIDIAccess({sysex:false});
+  const outSel = document.getElementById('midi-outs');
+  midi.outputs.forEach(o=>{
+    const opt=document.createElement('option');
+    opt.value=o.id; opt.textContent=o.name;
+    outSel.appendChild(opt);
+  });
+  let output=midi.outputs.get(outSel.value);
+  outSel.onchange=()=>{output=midi.outputs.get(outSel.value);};
+
+  /* ---------- SEQUENCER ----------- */
+  const NOTE_MAP=[36,38,42,46,45,47,50,49];      // 8 pads (General MIDI drums)
+  const STEPS=16;
+  const seqTable=document.getElementById('seq');
+
+  // Cabeçalho
+  const thead=document.createElement('thead');
+  const htr=document.createElement('tr');
+  htr.innerHTML='<th></th>' + [...Array(STEPS)].map((_,i)=>`<th>${i+1}</th>`).join('');
+  thead.appendChild(htr);
+  seqTable.appendChild(thead);
+
+  // Corpo
+  const tbody=document.createElement('tbody');
+  NOTE_MAP.forEach((note, row)=>{
+    const tr=document.createElement('tr');
+    tr.classList.add('row-'+row);
+    tr.innerHTML=`<td class="pad-label">Pad ${row+1}</td>` +
+      [...Array(STEPS)].map((_,step)=>`<td><input type="checkbox" data-note="${note}" data-step="${step}"></td>`).join('');
+    tbody.appendChild(tr);
+  });
+  seqTable.appendChild(tbody);
+
+  /* Transporte */
+  let step=0, playing=false, timer=null;
+  const playBtn=document.getElementById('play');
+  const stopBtn=document.getElementById('stop');
+
+  function highlightStep(s){
+    document.querySelectorAll('td.step-current').forEach(td=>td.classList.remove('step-current'));
+    document.querySelectorAll(`td:nth-child(${s+2})`).forEach(td=>td.classList.add('step-current'));
+  }
+  function advance(){
+    [...document.querySelectorAll(`input[data-step='${step}']`)].forEach(cb=>{
+      if(cb.checked && output){
+        const note=+cb.dataset.note;
+        const t=window.performance.now();
+        output.send([0x90,note,112],t);
+        output.send([0x80,note,0],t+80);
+      }
+    });
+    highlightStep(step);
+    step=(step+1)%STEPS;
+  }
+  function start(){
+    if(playing) return;
+    const bpm=+document.getElementById('bpm').value||120;
+    const interval=60000/(bpm*4);          // 16‑colcheia
+    playing=true; step=0; advance();
+    timer=setInterval(advance,interval);
+    playBtn.disabled=true; stopBtn.disabled=false;
+  }
+  function stop(){
+    playing=false;
+    clearInterval(timer);
+    playBtn.disabled=false; stopBtn.disabled=true;
+    document.querySelectorAll('td.step-current').forEach(td=>td.classList.remove('step-current'));
+  }
+  playBtn.onclick=start; stopBtn.onclick=stop;
+
+  /* ---------- KNOBS (CC 20‑29) ----------- */
+  const knobArea=document.getElementById('knob-area');
+  const KNOBS=[...Array(10)].map((_,i)=>({
+    cc:20+i, value:64, auto:false, period:500, phase:0, el:{}   // defaults
+  }));
+  KNOBS.forEach((k,i)=>{
+    const box=document.createElement('div');
+    box.className='knob-box';
+    box.innerHTML=`
+      <label>CC ${k.cc}</label>
+      <input type="range" min="0" max="127" value="${k.value}" class="knob">
+      <label><input type="checkbox" class="auto"> auto</label>
+      <label>Período (ms)
+        <input type="number" class="period" value="${k.period}" min="50" max="1000">
+      </label>`;
+    knobArea.appendChild(box);
+    k.el.range = box.querySelector('.knob');
+    k.el.auto  = box.querySelector('.auto');
+    k.el.period= box.querySelector('.period');
+
+    /* Interação manual */
+    k.el.range.oninput = () => {
+      k.value = +k.el.range.value;
+      if(output) output.send([0xB0, k.cc, k.value]);
+    };
+    /* Ligar/desligar automação */
+    k.el.auto.onchange = () => { k.auto = k.el.auto.checked; k.phase = 0; };
+    /* Atualizar período */
+    k.el.period.onchange = () => {
+      k.period = Math.min(1000, Math.max(50, +k.el.period.value));
+    };
+  });
+
+  /* Atualização automática dos knobs (requestAnimationFrame) */
+  let lastT = performance.now();
+  function tick(){
+    const now=performance.now(), dt=now-lastT;
+    KNOBS.forEach(k=>{
+      if(!k.auto) return;
+      k.phase = (k.phase + dt) % k.period;
+      const val = Math.round(63.5 + 63.5 * Math.sin((2*Math.PI*k.phase)/k.period)); // senóide 0–127
+      if(val!==k.value){
+        k.value=val; k.el.range.value=val;
+        if(output) output.send([0xB0,k.cc,val]);
+      }
+    });
+    lastT = now;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+})();
+</script>
+
+</body>
+</html>
